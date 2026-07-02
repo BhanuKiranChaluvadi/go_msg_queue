@@ -40,8 +40,7 @@ In our database, an organization is called a **"Tenant"**. Data from one tenant 
 
 Before drawing tables, here is how the database is designed to be legal and secure:
 
-1.  **Row-Level Isolation (Multi-Tenancy)**: Every single table has a `tenant_id` column. If you log in as Dr. Clara, the software automatically adds `WHERE tenant_id = 'Capio'` to every single database lookup. It is mathematically impossible for her to accidentally see SUS data.
-2.  **Audit Logs (HIPAA Requirement)**: HIPAA requires knowing *exactly* who looked at or changed medical data (PHI - Protected Health Information). Real medical databases never overwrite data. Instead, they append to an "Event Log". If Dr. Anna changes a diagnosis, we keep the old one and log the new one.
+1.  **Row-Level Isolation (Multi-Tenancy)**: Every single table has a `tenant_id` column. If you log in as Dr. Clara, the software automatically adds `WHERE tenant_id = 'Capio'` to every single database lookup. It is mathematically impossible for her to accidentally see SUS data.2.  **Audit Logs (HIPAA Requirement)**: HIPAA requires knowing *exactly* who looked at or changed medical data (PHI - Protected Health Information). Real medical databases never overwrite data. Instead, they append to an "Event Log". If Dr. Anna changes a diagnosis, we keep the old one and log the new one.
 3.  **Data Minimization (GDPR)**: Pharmacists are structurally blind to doctor's notes. The database tables are intentionally split so an external pharmacy only sees the `prescription` table, not the `appointment` or `note` tables.
 4.  **No "Hard" Deletes**: Medical records cannot just be "deleted" if someone clicks the wrong button. The database uses "Soft Deletes" (e.g., setting a `dismissed_at` date instead of wiping the row).
 
@@ -117,21 +116,39 @@ Highly sensitive Protected Health Information (PHI).
 
 *Security check:* Notice they all have `hosp-sus`. If Capio queries notes for Erik, they will ask for `tenant_id = hosp-capio`. They will never see `note-1`.
 
-### Step 6: Medicine (`prescription` table)
-This is an order for medicine. Unlike notes, prescriptions are deposited into a logical "shared registry" so external pharmacies can see them.
+### Step 6: Medicine (`prescription` tables)
+This is an order for medicine. It exists as **two records**: the hospital's private clinical copy, and a de-identified copy published into the **national prescription registry** so external pharmacies can fulfil it.
 
-| tenant_id | id | patient_id | medication | status |
-| :--- | :--- | :--- | :--- | :--- |
-| `hosp-sus` | `rx-1` | `pat-erik` | Beta Blockers | dispatched |
+**Hospital's private copy** (`prescription`, inside `hosp-sus`)
+| tenant_id | id | patient_id | medication | issued_at | expires_at | dispatched_at |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `hosp-sus` | `rx-1` | `pat-erik` | Beta Blockers | Oct 10 09:15 | Nov 10 | Oct 10 11:30 |
+
+**Published registry copy** (`registry.prescription`, *outside* every tenant)
+| registry_prescription_id | issuing_tenant | medication | expires_at |
+| :--- | :--- | :--- | :--- |
+| `reg-rx-1` | `hosp-sus` | Beta Blockers | Nov 10 |
+
+*Note:* there is **no stored `status` column**. Whether a prescription is `active`, `dispatched`, or `expired` is **derived on read** from `dispatched_at` and `expires_at` — so it can never go stale (e.g. read "active" the morning after it expired). The registry copy carries *what drug, for whom, until when* — never the note or diagnosis.
 
 ### Step 7: The Pharmacy Handover (`dispatch` table)
 When Erik goes to the mall, Johan (the pharmacist at Hjärtat) looks up the prescription and hands Erik the meds. The database creates a "receipt" of this action.
 
-| tenant_id (Issued By) | id | prescription_id | pharmacist_id (Fulfilled By) | pharmacy_id |
-| :--- | :--- | :--- | :--- | :--- |
-| `hosp-sus` | `disp-1` | `rx-1` | `pharm-johan` | `pharm-hjartat` |
+> **Important:** the `dispatch` row does **not** live inside the hospital's wall.
+> Johan works for `pharm-hjartat` and, by our own isolation rule, cannot read or
+> write rows tagged `tenant_id = hosp-sus`. So cross-pharmacy fulfilment happens in
+> a **national prescription registry** that lives *outside* every hospital and
+> pharmacy tenant (in Sweden this is literally *e-hälsomyndigheten*'s registry).
+> The hospital *publishes* a minimal, de-identified copy of the prescription into
+> the registry, and the `dispatch` receipt is written there — never inside
+> `hosp-sus`. The clinical record (notes, diagnosis) never leaves the hospital.
+> See [database-design.md §3.4](database-design.md) for the schema.
 
-*How it works*: Even though `rx-1` belongs to `hosp-sus`, the system allows Johan (who belongs to `pharm-hjartat`) to fulfill it. The database guarantees that if Hanna at Apoteket Lejonet tries to fulfill `rx-1` five seconds later, PostgreSQL will reject it because the `prescription` state has changed. 
+| registry_prescription_id | dispatch_id | pharmacy_tenant (Fulfilled By) | pharmacist_id |
+| :--- | :--- | :--- | :--- |
+| `reg-rx-1` | `disp-1` | `pharm-hjartat` | `pharm-johan` |
+
+*How it works*: The registry's `dispatch` table has a `UNIQUE(registry_prescription_id)` constraint. When the hospital issued `rx-1`, it published `reg-rx-1` into the national registry. Johan (at `pharm-hjartat`) fulfils it *there*. If Hanna at Apoteket Lejonet tries to fulfil `reg-rx-1` five seconds later, the unique constraint (under a serializable transaction) rejects her — exactly one winner, nationwide. The hospital's private copy is then reconciled to show `dispatched`, without Johan ever touching `hosp-sus` data.
 
 ### Step 8: The Audit Trail Log (`audit_event` table)
 This is the most critical table for GDPR/HIPAA. It acts as an undisputable black box recorder of *everything* that happened. 
@@ -142,6 +159,8 @@ This is the most critical table for GDPR/HIPAA. It acts as an undisputable black
 | `hosp-sus` | `evt-101` | `note_created` | `doc-anna` | `note-1` | Oct 10 09:10 |
 | `hosp-sus` | `evt-102` | `prescription_issued`| `doc-anna` | `rx-1` | Oct 10 09:15 |
 | `hosp-sus` | `evt-103` | `prescription_filled`| `pharm-johan` | `rx-1` | Oct 10 11:30 |
+
+*How `evt-103` gets here:* the fill itself happened in the **national registry** (that is where Johan acted). The registry has its own audit log; the hospital then **reconciles** that fill back into its own trail as `evt-103` so the hospital's history is complete. Johan never wrote directly into `hosp-sus`.
 
 If auditors ask, "Who authorized Erik's heart medication and who picked it up?", the system reads this exact table.
 
@@ -209,8 +228,9 @@ To truly design a healthcare database, you must assume people will try to abuse 
 
 **The Dilemma:** If someone with master database access can rewrite the logs, the hospital fails its HIPAA security audit. Logs must be mathematically irrefutable.
 *   **The Database Solution (Immutable Ledger):** 
-    1. **Database Triggers:** We install PostgreSQL `TRIGGERS` at the absolute lowest level of the database engine on the `audit_event` table. If any `UPDATE` or `DELETE` command hits that table, the trigger outright rejects it. The table is physically restricted to `INSERT` (Append-Only) operations.
-    2. **Cryptographic Hashing:** For maximum security, each new row inserted into `audit_event` includes a hashed cryptographic signature of the *previous* row's ID and timestamp (similar to how a blockchain works). If a rogue admin somehow manages to alter `evt-101`, the mathematical link to `evt-102` will instantly break, and the weekly security script will detect the tampering immediately.
+    1. **Append-only permissions:** the application's database role is granted **INSERT and SELECT only** on `audit_event` — no `UPDATE`, no `DELETE`. A rogue admin's `UPDATE` is rejected because the privilege simply does not exist.
+    2. **Engine-specific enforcement:** on **PostgreSQL** you can additionally install a `TRIGGER` that hard-rejects any `UPDATE`/`DELETE` on the table. On **CockroachDB** (our chosen engine), trigger support is limited/absent, so we rely on the permission model above plus the hash chain below rather than triggers.
+    3. **Cryptographic Hashing:** each new row includes a hash of the *previous* row's `(id, occurred_at, hash)` (like a blockchain). If anyone alters `evt-101`, the mathematical link to `evt-102` breaks, and a periodic verifier detects the tampering immediately — this works on *any* engine.
 
 ---
 

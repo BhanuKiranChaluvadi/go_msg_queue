@@ -66,8 +66,8 @@ Now we look at the actual clinical operations the prompt asks us to build.
     1.  *Noun:* A doctor writes a prescription. It belongs to a patient and has an expiration date. We need a **`prescription`** table.
     2.  *Verb:* A pharmacist *dispatches* it. The prompt says "becomes unavailable after dispatch." We can't just change `status = dispatched` on the prescription itself because we also need to know *who* gave the medicine and *when* (for legal audit!). Therefore, the action of dispensing the drug is a Bridge Table joining the Prescription to the Pharmacist.
 *   **The Deduction:**
-    *   Table: **`prescription`** (`tenant_id`, `id`, `patient_id`, `appointment_id`, `medication`, `expires_at`, `status='active/dispatched/expired'`).
-    *   Table: **`dispatch`** (`tenant_id`, `id`, `prescription_id`, `pharmacist_id`, `dispatched_at`). 
+    *   Table: **`prescription`** (`tenant_id`, `id`, `patient_id`, `appointment_id`, `medication`, `issued_at`, `expires_at`, `dispatched_at`). *Status (`active`/`dispatched`/`expired`) is **derived on read** from `dispatched_at` + `expires_at`, not stored — a stored status goes stale the moment a prescription expires. See [database-design.md §3.4](database-design.md).*
+    *   Table: **`dispatch`** (`id`, `registry_prescription_id`, `pharmacy_tenant`, `pharmacist_id`, `dispatched_at`). *Because an external pharmacy is a **different tenant**, prescriptions destined for external fulfilment are published into a **national prescription registry** that lives outside every hospital and pharmacy wall, and the dispatch receipt is written **there** — never inside the issuing hospital's rows, which a pharmacist legally cannot read. See [database-design.md §3.4](database-design.md).*
 
 ---
 
@@ -114,10 +114,10 @@ Here is the final derived structure visualized with an example "Story" running t
 |---|---|---|---|---|---|
 | `hosp-ada` | `note-1` | `appt-1` | "Slight headache..." | `complete` | `{}` |
 
-**4. `prescription` & `dispatch` (Pharmacy Fufillment)**
-| tenant_id | id | prescription_id | pharmacist_id | dispatched_at |
-|---|---|---|---|---|
-| `hosp-ada` | `disp-1` | `rx-1` | `pharm-pia` | 2027-03-01 10:05 |
+**4. `prescription` (hospital) & `dispatch` (national registry)**
+| where | id | prescription | pharmacy_tenant | pharmacist_id | dispatched_at |
+|---|---|---|---|---|---|
+| `registry` | `disp-1` | `reg-rx-1` | `pharm-hjartat` | `pharm-johan` | 2027-03-01 10:05 |
 
 **5. `webhook` (Live Pings) & `event` (Audit/Analytics Log)**
 | tenant_id | id | type | actor_id | occurred_at |
