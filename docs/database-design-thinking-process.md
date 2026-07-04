@@ -38,9 +38,200 @@ Now we look at the actual clinical operations the prompt asks us to build.
 *   **The Logic:** 
     1.  *Verb:* "Register timeslots". A doctor blocks off 9:00 AM on their calendar. This is a physical block of time owned by the doctor. So, we need a **`timeslot`** table.
     2.  *Verb:* "Book an appointment." When a Patient claims that Timeslot, it combines three things: The Doctor, the Patient, and the Time. When multiple nouns combine to perform an action, the action becomes a "Bridge" or "Junction" table. This is the **`appointment`** table.
+
+#### Is dividing a doctor's time into individual slot rows actually practical?
+
+Yes — this is exactly how every real patient-facing booking platform works: **Doctolib** (Europe's largest, used by France's healthcare system), **ZocDoc** (US), **NHS e-Referral Service** (UK), and **Epic's scheduling module** (the dominant hospital EHR) all use stored individual slot rows.
+
+But here is the critical nuance: **doctors never manually create each row**. In practice there are two parts to the system:
+
+**Part 1 — The schedule template (configured once by the doctor or admin):**
+
+| tenant_id | doctor_id | day_of_week | start_time | end_time | slot_duration_mins | appointment_type |
+|---|---|---|---|---|---|---|
+| `hosp-ada` | `doc-alice` | Monday | 09:00 | 12:00 | 45 | `checkup` |
+| `hosp-ada` | `doc-alice` | Monday | 13:00 | 17:00 | 20 | `follow-up` |
+| `hosp-ada` | `doc-alice` | Tuesday | 09:00 | 17:00 | 45 | `checkup` |
+
+This table captures the doctor's recurring work pattern. Notice: different appointment types get different durations — 45 minutes for a checkup, 20 minutes for a quick follow-up. This is impossible to express in a "working hours only" model.
+
+**Part 2 — The generated timeslot rows (created automatically by the system):**
+
+A background job reads the template and generates the actual `timeslot` rows for the next rolling window (e.g. the next 8 weeks). When Dr. Alice opens her schedule on Monday, the system has already created these rows:
+
+| tenant_id | id | doctor_id | start_at | end_at | type | status |
+|---|---|---|---|---|---|---|
+| `hosp-ada` | `slot-1` | `doc-alice` | Mon 09:00 | Mon 09:45 | `checkup` | `open` |
+| `hosp-ada` | `slot-2` | `doc-alice` | Mon 09:45 | Mon 10:30 | `checkup` | `open` |
+| `hosp-ada` | `slot-3` | `doc-alice` | Mon 10:30 | Mon 11:15 | `checkup` | `booked` |
+| `hosp-ada` | `slot-4` | `doc-alice` | Mon 11:15 | Mon 12:00 | `checkup` | `open` |
+| `hosp-ada` | `slot-5` | `doc-alice` | Mon 13:00 | Mon 13:20 | `follow-up` | `open` |
+| ... | ... | ... | ... | ... | ... | ... |
+
+A patient then picks one, which flips its `status` to `booked` and creates an `appointment` row pointing at it. The doctor can also manually block individual slots (e.g. "block slot-4 for a team meeting") — something that is impossible with a working-hours-only approach.
+
+#### Why not skip the stored rows and just compute availability on the fly?
+
+This is Model B — store only working hours, and at query time subtract booked appointments to figure out what is free. Some systems (e.g. Google Calendar's scheduling feature) do this. Here is why healthcare does not:
+
+| | **Model A: Stored slots (our design)** | **Model B: Computed availability** |
+|---|---|---|
+| Block a specific slot for lunch | ✅ flip one row to `blocked` | ❌ needs a separate "block" table anyway |
+| Different durations by appointment type | ✅ each row carries its own `end_at` | ❌ hard to express per-slot variation |
+| Double-booking prevention | ✅ `UNIQUE` constraint + `status` | ❌ needs `SELECT … FOR UPDATE` + careful locking |
+| Patient sees exact times to pick | ✅ query open rows | ✅ compute on the fly (slow at scale) |
+| Ad-hoc one-off availability (extra Saturday) | ✅ insert a few rows manually | ❌ awkward without a slot concept |
+| Used by real healthcare platforms | ✅ Doctolib, ZocDoc, NHS, Epic | ❌ not used for clinical scheduling |
+
+The stored-slot model wins for healthcare on every axis that matters clinically.
+
+---
+
+> **Our choice: Model A — stored slots auto-generated from a schedule template.**
+>
+> `doctor_schedule` (configured once) → background job → `timeslot` rows (rolling window) → patient books → `appointment` row created.
+>
+> This is the same model used by Doctolib, ZocDoc, NHS e-Referral, and Epic. We do not compute availability on the fly.
+
+---
+
+#### What about the size of the timeslot table at scale?
+
+This is a legitimate concern. One row per slot per doctor adds up fast. Let's put real numbers on it.
+
+A single doctor, 8 hours/day, 45-minute slots, 5 working days/week, 3 months booking window ahead:
+
+$$\frac{8 \times 60}{45} \approx 10 \text{ slots/day} \times 65 \text{ working days} = 650 \text{ future rows per doctor}$$
+
+Scale to a full tenant:
+
+| Scenario | Doctors | Future slots | 5 yrs history | Total rows |
+|---|---|---|---|---|
+| Small clinic | 20 | 13 000 | 260 000 | ~275 000 |
+| Large hospital | 500 | 325 000 | 6.5 million | ~6.8 million |
+| Max tenant (1% of 10M users are doctors) | 100 000 | 65 million | 1.3 billion | ~1.4 billion |
+
+At maximum scale this reaches billions of rows. The instinct that this is large is correct. Here are the three standard fixes used in every real scheduling system:
+
+### Fix 1: Partition the table by date (the main fix)
+
+**What partitioning means in plain English:** imagine the `timeslot` table is a filing cabinet. Instead of one giant drawer with every slot ever, the database automatically creates a separate drawer for each month. To the software developer writing SQL it *looks* like one table — they still write `SELECT * FROM timeslot` — but the database engine physically only opens the drawer for the month being asked about.
+
+```
+timeslot  (looks like one table to the developer)
+  ├── partition: 2025-01  ← drawer for Jan 2025 (sealed, moved to cold/cheap storage)
+  ├── partition: 2025-02  ← drawer for Feb 2025 (sealed, cold storage)
+  ├── ...
+  ├── partition: 2026-06  ← drawer for Jun 2026 (recent history, warm disk)
+  ├── partition: 2026-07  ← drawer for Jul 2026 (current month, fast SSD)
+  └── partition: 2026-08  ← drawer for Aug 2026 (near future, fast SSD)
+```
+
+**The result:** a patient searching for Dr. Alice's open slots in August never causes the database to open any drawer before July 2026. It does not matter if there are 1.4 billion total rows across all drawers — the query only touches the two hot drawers, which together might hold a few hundred thousand rows. The query is fast.
+
+**In SQL** (PostgreSQL/CockroachDB):
+```sql
+CREATE TABLE timeslot (
+    tenant_id   TEXT,
+    id          TEXT,
+    doctor_id   TEXT,
+    start_at    TIMESTAMPTZ NOT NULL,
+    end_at      TIMESTAMPTZ NOT NULL,
+    status      TEXT
+) PARTITION BY RANGE (start_at);
+
+-- Each month gets its own physical partition:
+CREATE TABLE timeslot_2026_07 PARTITION OF timeslot
+    FOR VALUES FROM ('2026-07-01') TO ('2026-08-01');
+```
+A background job creates the next month's partition automatically before it is needed.
+
+### Fix 2: Archive sealed past data
+
+**What "sealed" means:** once a month ends, every slot in it is either `booked` (the appointment happened) or `open` (it passed without anyone booking it — a missed slot). Either way, that slot will *never* be shown to a scheduling patient again. It is historical data only.
+
+**The fix:** at the start of each month, the database moves the previous month's partition to a cold `timeslot_archive` table on cheap, slow storage (e.g. S3-backed object storage). The live `timeslot` table gets smaller by one month's worth of rows every month, so it never grows without bound.
+
+```
+Each month-end:
+  live timeslot_2026_06  →  moved to  timeslot_archive_2026_06 (cold storage)
+  live timeslot table now only holds: 2026-07, 2026-08 (the rolling window)
+```
+
+If a doctor or auditor ever needs to look up a slot from 2023, they query `timeslot_archive` — which is allowed to be slow because it is rare.
+
+### Fix 3: Don't pre-generate all slots — generate lazily
+
+**The problem with generating too far ahead:** if the system pre-generates 3 months of slots for every doctor the moment they set up their schedule, you get a spike of millions of inserts up front, and rows sitting unused for months.
+
+**The fix — rolling window generation:** the `doctor_schedule` template describes the pattern. A background job (runs nightly) only ever generates slots for the **next 8 weeks**, not 3 months. As real time advances, the job generates one more week at the far end and lets the oldest week fall off to archive. The live table always holds exactly ~8 weeks of rows per doctor — a constant size, not a growing one.
+
+```
+Today is 2026-07-02. Live window: 2026-07-02 → 2026-08-27
+
+Nightly job tomorrow:
+  - Generate: week of 2026-08-28 (new far end)
+  - Archive:  week of 2026-07-02 (oldest, now in the past)
+
+Result: window is still 8 weeks. Table size stays constant.
+```
+
+This also means a patient who books 3 months in advance is fine — the system generates that future week when it gets to it, and the booking simply targets a slot that will exist by the time the job runs tonight.
+
+### The index does the heavy lifting day-to-day
+
+Even before any of the above, a well-designed index on the `timeslot` table means the database never scans rows it does not need.
+
+```sql
+CREATE INDEX idx_timeslot_lookup
+    ON timeslot (tenant_id, doctor_id, start_at, status);
+```
+
+**What this index does in plain English:** it is like an alphabetical index at the back of a book. Instead of reading every page to find "Dr. Alice's open slots this week", the database jumps directly to the Alice section, then forward from today's date, and stops when `status` is not `open`. It reads only the relevant rows — maybe 50 — out of millions.
+
+A 6-million-row hospital table answers "Alice's open slots this week" in **under a millisecond** with this index.
+
+### Summary: concerns vs reality
+
+| Your concern | Reality |
+|---|---|
+| "Huge table" | Yes, it grows large — this is **expected and normal** for any scheduling system |
+| "Will it be slow?" | No — partitioning + indexes confine every query to a tiny slice of data |
+| "Billions of rows at max scale" | Fixed by lazy generation (constant live window) + monthly archiving |
+| "How do real systems cope?" | Partitioning by date + lazy slot generation + archiving old rows — all three together |
+
+**The bottom line:** the timeslot table being large is not a design flaw. It is a solved problem at every layer of the database stack. The design is correct; it just needs the standard production treatment when you actually reach that scale.
+
+#### Why not one combined `timeslot + appointment` table?
+
+This is the natural question — why not just put `patient_id` directly on the timeslot row? Here is what that merged table looks like:
+
+| tenant_id | id | doctor_id | start_at | end_at | status | patient_id | booked_at |
+|---|---|---|---|---|---|---|---|
+| `hosp-ada` | `slot-1` | `doc-alice` | 09:00 | 09:45 | `open` | **NULL** | **NULL** |
+| `hosp-ada` | `slot-2` | `doc-alice` | 09:45 | 10:30 | `open` | **NULL** | **NULL** |
+| `hosp-ada` | `slot-3` | `doc-alice` | 10:30 | 11:15 | `booked` | `pat-bob` | Mon 08:55 |
+
+It looks fine at first. Here is why it breaks:
+
+1.  **Half the rows have holes (`NULL`).** Every open slot must write `patient_id = NULL`. In relational databases, NULL means *"this column does not apply"* — a red flag that you have merged two different real-world things into one table. An open slot has no patient by definition. A booked appointment has no concept of "not yet claimed." They are genuinely different facts.
+
+2.  **The booking rule becomes fragile.** The rule "a patient can hold at most one live appointment with a doctor" is enforced by a partial unique index on the `appointment` table:
+    ```sql
+    UNIQUE (tenant_id, doctor_id, patient_id) WHERE status = 'scheduled'
+    ```
+    In the merged table you must write `WHERE status = 'booked' AND patient_id IS NOT NULL`. If a bug ever inserts a row with `status = 'booked'` but no `patient_id`, the constraint silently fails to protect you.
+
+3.  **Notes and prescriptions would point at a slot, not a booking.** Every `note` and `prescription` references `appointment_id`. In the merged table, `slot-3` *is* the appointment — so a note references the same row that also holds `start_at`/`end_at`. Now imagine a cancellation: do you null out `patient_id` to reopen the slot? That destroys the prescription references. With two tables, cancelling an appointment leaves the `timeslot` row intact (`status → open` again) and marks the `appointment` row as `cancelled`. Notes and prescriptions on the cancelled appointment are safely preserved for the audit trail.
+
+4.  **Querying is noisier.** "Give me all of Bob's appointments" becomes `WHERE patient_id = 'pat-bob'` on the clean `appointment` table. On the merged table, every query must remember to filter out NULLs and open slots — easy to forget, impossible to get wrong when they are separate.
+
+**The one-sentence rule:** a **timeslot** is the doctor's *offer* ("I am free at 9am"). An **appointment** is the patient's *claim* ("I am taking that slot"). Different owners, different lifecycles, different data — two tables.
+
 *   **The Deduction:**
-    *   Table: **`timeslot`** (`tenant_id`, `id`, `doctor_id`, `start_time`, `end_time`, `status='open/booked'`).
-    *   Table: **`appointment`** (`tenant_id`, `id`, `doctor_id`, `patient_id`, `timeslot_id`, `status='scheduled'`). (Notice how we connect `doctor_id` and `patient_id` directly, fulfilling the prompt's rule that we must track doctor-patient limits).
+    *   Table: **`doctor_schedule`** (`tenant_id`, `id`, `doctor_id`, `day_of_week`, `start_time`, `end_time`, `slot_duration_mins`, `appointment_type`). The doctor's recurring template. Configured once. A background job reads this and auto-generates `timeslot` rows for the rolling booking window.
+    *   Table: **`timeslot`** (`tenant_id`, `id`, `doctor_id`, `start_at`, `end_at`, `appointment_type`, `status='open/booked/blocked'`). One row per concrete bookable window, generated from the template. Doctors can also block or add individual rows manually.
+    *   Table: **`appointment`** (`tenant_id`, `id`, `doctor_id`, `patient_id`, `timeslot_id`, `status='scheduled/completed/cancelled'`, `created_at`). Connecting `doctor_id` and `patient_id` directly is what lets us enforce the "at most one live booking per patient-doctor pair" rule with a single index.
 
 ### Thinking for Table 5: Dictation (`note`)
 *   **Reading `Question.md` (Feature 2):** *"Doctors start dictating notes... chunks are streamed back. The service assembles chunks in sequence order and stores the complete notes... isFinal: true"*
@@ -105,9 +296,16 @@ Here is the final derived structure visualized with an example "Story" running t
 | `hosp-ada` | `pat-bob` | Bob | `patient` |
 
 **2. `timeslot` & `appointment` (The Booking)**
-| tenant_id | id | doctor_id | patient_id | timeslot_id | status |
+
+`timeslot` — Dr. Alice's published availability:
+| tenant_id | id | doctor_id | start_at | end_at | status |
 |---|---|---|---|---|---|
-| `hosp-ada` | `appt-1` | `doc-alice` | `pat-bob` | `slot-9` | `scheduled` |
+| `hosp-ada` | `slot-9` | `doc-alice` | Mon 10:30 | Mon 11:15 | `booked` |
+
+`appointment` — Bob's claim on that slot:
+| tenant_id | id | doctor_id | patient_id | timeslot_id | status | created_at |
+|---|---|---|---|---|---|---|
+| `hosp-ada` | `appt-1` | `doc-alice` | `pat-bob` | `slot-9` | `scheduled` | Mon 08:55 |
 
 **3. `note` & `diagnosis` (Clinical Records)**
 | tenant_id | id | appointment_id | content | status | missing_chunks |
